@@ -49,6 +49,11 @@ describe('authentication', () => {
     expect(rs.filter((r) => r.status === 200)).toHaveLength(1); expect(await User.countDocuments({ role: 'SUPERADMIN', active: true })).toBe(1);
     await User.updateOne({ _id: admin.id }, { $set: { role: 'SUPERADMIN', active: true } }); await User.updateOne({ _id: other.id }, { $set: { active: false } }); expect(code(await admin.patch(`/users/${admin.id}`, { active: false }))).toBe('LAST_SUPERADMIN');
   });
+  it('answers preflight requests for the configured site only', async () => {
+    const ask = (origin: string) => supertest(app).options('/api/v1/stock/operations').set('Origin', origin).set('Access-Control-Request-Method', 'POST').set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key,x-mitwaba-client');
+    const ok = await ask('http://localhost:5173'); expect(ok.status).toBe(204); expect(ok.headers).toMatchObject({ 'access-control-allow-origin': 'http://localhost:5173', 'access-control-allow-credentials': 'true' }); expect(ok.headers['access-control-allow-headers']).toContain('idempotency-key');
+    expect((await ask('https://evil.example')).headers['access-control-allow-origin']).toBeUndefined();
+  });
   it('allows only configured origins and hides internals', async () => {
     expect((await supertest(app).get('/health').set('Origin', 'https://evil.example')).headers['access-control-allow-origin']).toBeUndefined(); expect((await supertest(app).get('/health/ready')).status).toBe(200);
     const r = await supertest(app).post('/api/v1/auth/login').set('Content-Type', 'application/json').send('{bad'); expect(r.status).toBe(400); expect(JSON.stringify(r.body)).not.toMatch(/node_modules|at /);

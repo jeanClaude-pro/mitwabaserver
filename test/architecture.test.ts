@@ -12,6 +12,10 @@ describe('architecture', () => {
     const offenders = files('src').filter((f) => !f.replaceAll('\\', '/').endsWith('inventory/engine.ts')).filter((f) => /\$inc: \{ currentStock|\$set: \{ (currentStock|stockValueMinor|stockStatus)|Movement\.(create|insertMany|bulkWrite)|Operation\.(create|insertMany|updateOne)/.test(readFileSync(f, 'utf8')));
     expect(offenders).toEqual([]);
   });
+  it('keeps real credentials out of the example file, which is public', () => {
+    const example = readFileSync('.env.example', 'utf8');
+    expect(/^MONGODB_URI=(.*)$/m.exec(example)?.[1]).toMatch(/^mongodb\+srv:\/\/USER:PASSWORD@/); expect(/^JWT_ACCESS_SECRET=(.*)$/m.exec(example)?.[1]).toBe('');
+  });
   it('documents every route', () => {
     const paths = openApiDocument().paths;
     expect(registry.length).toBeGreaterThan(50);

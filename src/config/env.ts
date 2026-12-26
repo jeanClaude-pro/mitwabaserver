@@ -31,7 +31,12 @@ const schema = z
   .superRefine((e, ctx) => {
     if (e.COOKIE_SAMESITE === 'none' && e.COOKIE_SECURE === false)
       ctx.addIssue({ code: 'custom', message: 'COOKIE_SAMESITE=none requires secure cookies' });
-    if (e.CORS_ORIGINS.includes('*')) ctx.addIssue({ code: 'custom', message: 'CORS_ORIGINS must list explicit origins' });
+    const bad = (path: string, message: string) => ctx.addIssue({ code: 'custom', path: [path], message });
+    for (const o of e.CORS_ORIGINS) if (!URL.canParse(o) || new URL(o).origin !== o) bad('CORS_ORIGINS', `"${o}" is not an exact site address such as https://your-site.netlify.app (no path, no wildcard)`);
+    if (e.NODE_ENV !== 'production') return;
+    if (!e.CORS_ORIGINS.length || e.CORS_ORIGINS.some((o) => !o.startsWith('https://') || o.includes('localhost'))) bad('CORS_ORIGINS', 'must list the https address of the Netlify site, without localhost');
+    if (/replace|change-?me|example|secret-of/i.test(e.JWT_ACCESS_SECRET)) bad('JWT_ACCESS_SECRET', 'still has the example value; generate a random one');
+    if (/USER:PASSWORD@|<[^>]*>/.test(e.MONGODB_URI)) bad('MONGODB_URI', 'still has placeholders');
   });
 
 const parsed = schema.safeParse(process.env);
