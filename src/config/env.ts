@@ -1,7 +1,8 @@
+import { resolve } from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 
-dotenv.config({ quiet: true });
+dotenv.config({ path: resolve(import.meta.dirname, '../../.env'), quiet: true });
 
 const bool = z.enum(['true', 'false']).transform((v) => v === 'true');
 
@@ -10,6 +11,7 @@ const schema = z
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().int().positive().default(4000),
     MONGODB_URI: z.string().min(1),
+    MONGODB_DB_NAME: z.string().trim().min(1).optional(),
     MONGODB_MAX_POOL: z.coerce.number().int().min(1).max(100).default(10),
     JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET must contain at least 32 characters'),
     ACCESS_TOKEN_MINUTES: z.coerce.number().int().min(1).max(60).default(10),

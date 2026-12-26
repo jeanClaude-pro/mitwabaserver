@@ -65,6 +65,17 @@ describe('sign-up', () => {
     expect((await admin.post(`/users/${id}/approve`, { role: 'VIEWER' })).body.data).toMatchObject({ role: 'VIEWER', active: true, pending: false }); expect((await login(f.email)).body.data.user.role).toBe('VIEWER');
     expect(await Alert.countDocuments({ dedupeKey: `user:${id}`, status: 'ACTIVE' })).toBe(0); expect(code(await admin.post(`/users/${id}/approve`, { role: 'SUPERADMIN' }))).toBe('ALREADY_PROCESSED'); expect(code(await admin.post(`/users/${id}/reject`))).toBe('ALREADY_PROCESSED');
   });
+  it('opens only the very first account directly, even when several people race for it', async () => {
+    const saved = await User.find().select('+passwordHash').lean(); await User.deleteMany({});
+    try {
+      const pub = async () => (await supertest(app).get('/api/v1/settings/public')).body.data.firstAccount;
+      expect(await pub()).toBe(true); expect((await register(form('VIEWER'))).body.data.status).toBe('PENDING'); expect(await pub()).toBe(true);
+      const forms = [form(), form(), form(), form()]; const rs = await Promise.all(forms.map(register));
+      expect(rs.map((r) => r.body.data?.status).sort()).toEqual(['ACTIVE', 'PENDING', 'PENDING', 'PENDING']); expect(await User.countDocuments({ active: true })).toBe(1);
+      const winner = forms[rs.findIndex((r) => r.body.data.status === 'ACTIVE')]; expect((await login(winner?.email ?? '')).body.data.user.role).toBe('SUPERADMIN');
+      expect(await pub()).toBe(false); expect((await register(form())).body.data.status).toBe('PENDING');
+    } finally { await User.deleteMany({}); await User.insertMany(saved); }
+  });
   it('removes a rejected sign-up and never touches an existing account', async () => {
     const f = form('VIEWER'); await register(f); const id = String((await User.findOne({ email: f.email }).lean())?._id); expect((await admin.post(`/users/${id}/reject`)).status).toBe(200); expect(code(await login(f.email))).toBe('INVALID_CREDENTIALS');
     const known = await makeUser('VIEWER'); const r = await register({ ...f, email: known.email, password: 'Autre-Secret-99' }); expect(r.status).toBe(202); expect(r.body.data).toEqual({ status: 'PENDING' }); expect((await login(known.email)).status).toBe(200);

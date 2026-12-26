@@ -7,10 +7,11 @@ import { AppError, duplicateKey, notFound } from '../../lib/errors.js';
 import { createModule, idParams, requiredText } from '../../lib/http.js';
 import { oid, randomToken, sha256 } from '../../lib/util.js';
 import { MAX_PENDING_USERS, ROLES } from '../../models/constants.js';
-import { Session, User, type IUser } from '../../models/index.js';
+import { Counter, Session, User, type IUser } from '../../models/index.js';
 import { dispatchPush, raiseAlert } from '../alerts/service.js';
 import { audit } from '../audit/service.js';
 import { getSettings } from '../settings/service.js';
+import { isFirstAccount } from '../users/first-account.js';
 import { signAccessToken } from './guard.js';
 import { burnTime, hashPassword, passwordSchema, verifyPassword } from './passwords.js';
 
@@ -48,10 +49,23 @@ router.use('/login', loginLimiter);
 router.use('/register', rateLimit({ windowMs: 60 * 60_000, limit: env.NODE_ENV === 'test' ? 1000 : 10, standardHeaders: 'draft-8', legacyHeaders: false, handler: (_req, _res, next) => next(new AppError('RATE_LIMITED')) }));
 
 route({
-  method: 'post', path: '/register', summary: 'Ask for an account with a chosen role (needs superadmin approval)', auth: 'public', status: 202,
+  method: 'post', path: '/register', summary: 'Create the very first account directly, or ask for an account that needs superadmin approval', auth: 'public', status: 202,
   body: z.strictObject({ name: requiredText(100), email: z.email().max(200).toLowerCase(), password: passwordSchema, role: z.enum(ROLES) }),
   handler: async ({ body, req, requestId }) => {
     assertCsrf(req);
+    if (body.role === 'SUPERADMIN' && (await isFirstAccount())) {
+      const hash = await hashPassword(body.password);
+      const created = await inTransaction(async (session) => {
+        // Writing one shared document makes two simultaneous first sign-ups conflict: the loser retries, sees the winner, and waits for approval.
+        await Counter.updateOne({ _id: 'superadmin-guard' }, { $inc: { value: 1 } }, { session, upsert: true });
+        if (!(await isFirstAccount(session))) return false;
+        await User.deleteOne({ email: body.email, pending: true }, { session });
+        const [u] = await User.create([{ name: body.name, email: body.email, role: 'SUPERADMIN', passwordHash: hash }], { session });
+        await audit({ user: { id: String(u?._id), name: body.name }, action: 'SUPERADMIN_BOOTSTRAPPED', resource: 'USER', resourceId: String(u?._id), after: { email: body.email, via: 'SIGN_UP' }, requestId, ip: req.ip ?? '' }, session);
+        return true;
+      });
+      if (created) return { status: 'ACTIVE' };
+    }
     if ((await getSettings()).signupEnabled === false) throw new AppError('SIGNUP_DISABLED');
     if ((await User.countDocuments({ pending: true })) >= MAX_PENDING_USERS) throw new AppError('RATE_LIMITED');
     const passwordHash = await hashPassword(body.password);

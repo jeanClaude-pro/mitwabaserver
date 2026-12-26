@@ -5,8 +5,12 @@ mongoose.set('strictQuery', 'throw');
 mongoose.set('autoIndex', false);
 mongoose.set('autoCreate', false);
 
-export async function connectDb(uri = env.MONGODB_URI): Promise<void> {
-  await mongoose.connect(uri, { maxPoolSize: env.MONGODB_MAX_POOL, serverSelectionTimeoutMS: 10_000 });
+export async function connectDb(): Promise<void> {
+  await mongoose.connect(env.MONGODB_URI, {
+    dbName: env.MONGODB_DB_NAME,
+    maxPoolSize: env.MONGODB_MAX_POOL,
+    serverSelectionTimeoutMS: 10_000,
+  });
   await assertTransactions();
 }
 

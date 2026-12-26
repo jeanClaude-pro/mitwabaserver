@@ -3,8 +3,9 @@ import { createApp } from './app.js';
 import { env } from './config/env.js';
 import { connectDb } from './db/connect.js';
 import { logger } from './lib/logger.js';
-import { IntegrityReport } from './models/index.js';
+import { IntegrityReport, syncIndexes } from './models/index.js';
 import { runReconciliation } from './modules/integrity/service.js';
+import { isFirstAccount } from './modules/users/first-account.js';
 
 const DAY = 86_400_000;
 async function dailyCheck() {
@@ -16,6 +17,8 @@ async function dailyCheck() {
 
 try {
   await connectDb();
+  // A new database gets its collections and unique indexes before anyone can sign up. Later changes go through db:indexes.
+  if (await isFirstAccount()) await syncIndexes();
 } catch (err) {
   logger.fatal({ err }, 'cannot start: database unavailable');
   process.exit(1);

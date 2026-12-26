@@ -503,7 +503,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Ask for an account with a chosen role (needs superadmin approval)",
+        "summary": "Create the very first account directly, or ask for an account that needs superadmin approval",
         "description": "Public.",
         "security": [],
         "parameters": [],

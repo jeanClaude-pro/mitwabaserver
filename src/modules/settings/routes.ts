@@ -8,12 +8,13 @@ import { Settings } from '../../models/index.js';
 import { pushEnabled } from '../alerts/service.js';
 import { audit, diff } from '../audit/service.js';
 import { deleteImage, imageBody, storeImage } from '../products/images.js';
+import { isFirstAccount } from '../users/first-account.js';
 import { clearSettingsCache, getSettings } from './service.js';
 
 const { router, route } = createModule('/settings');
 const FIELDS = ['businessName', 'address', 'phone', 'email', 'defaultLanguage', 'timezone', 'defaultUnit', 'defaultMinStock', 'signupEnabled', 'financeEnabled', 'currencies', 'reportFooter', 'notifications'] as const;
 
-route({ method: 'get', path: '/public', summary: 'Branding for the sign-in screen', auth: 'public', handler: async () => { const s = await getSettings(); return { businessName: s.businessName, logoKey: s.logoKey, defaultLanguage: s.defaultLanguage, signupEnabled: s.signupEnabled ?? true }; } });
+route({ method: 'get', path: '/public', summary: 'Branding for the sign-in screen', auth: 'public', handler: async () => { const s = await getSettings(); return { businessName: s.businessName, logoKey: s.logoKey, defaultLanguage: s.defaultLanguage, signupEnabled: s.signupEnabled ?? true, firstAccount: await isFirstAccount() }; } });
 route({ method: 'get', path: '/', summary: 'Application settings', auth: ROLES, handler: async () => ({ ...(await getSettings()), pushPublicKey: pushEnabled ? env.VAPID_PUBLIC_KEY : null }) });
 route({
   method: 'patch', path: '/', summary: 'Update settings', auth: ['SUPERADMIN'],
