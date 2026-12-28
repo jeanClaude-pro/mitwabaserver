@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { notFound } from '../../lib/errors.js';
 import { boolQuery, createModule, cursorQuery, idParams, objectId, Paged, pageMeta, pageQuery, requiredText, text } from '../../lib/http.js';
+import { LIMITS } from '../../lib/rate-limit.js';
 import { oid } from '../../lib/util.js';
-import { DIRECT_OPERATIONS, MAX_OPERATION_LINES } from '../../models/constants.js';
+import { ADMIN, DIRECT_OPERATIONS, MAX_OPERATION_LINES, READERS } from '../../models/constants.js';
 import { Correction, IntegrityReport, Movement, Operation, Product } from '../../models/index.js';
 import { dispatchPush, raiseAlert, resolveAlert } from '../alerts/service.js';
 import { audit } from '../audit/service.js';
@@ -12,14 +13,12 @@ import { nextReference, postOperation, postReversal, rebuildBalance, toBaseUnits
 import { runIdempotent } from './idempotency.js';
 
 const { router, route } = createModule('/stock');
-const WRITERS = ['SUPERADMIN', 'STOCK_MANAGER'] as const;
-const ADMIN = ['SUPERADMIN'] as const;
 const count = z.number().int().min(0).max(100_000_000);
 const amount = z.number().int().min(0).max(1_000_000_000_000).nullable().optional();
 const reason = z.string().trim().min(3).max(300);
 
 route({
-  method: 'post', path: '/operations', summary: 'Record a stock operation on one or more products (atomic)', auth: WRITERS, status: 201, idempotent: true,
+  method: 'post', path: '/operations', summary: 'Record a stock operation on one or more products (atomic)', auth: ADMIN, status: 201, idempotent: true,
   body: z.strictObject({
     type: z.enum(DIRECT_OPERATIONS), reason: text(300).optional(), externalReference: text(80).optional(),
     lines: z.array(z.strictObject({ productId: objectId, packages: count.default(0), pieces: count.default(0), unitAmountMinor: amount, packageAmountMinor: amount }).refine((l) => l.packages + l.pieces > 0, { path: ['quantity'], message: 'QUANTITY_REQUIRED' })).min(1).max(MAX_OPERATION_LINES),
@@ -35,7 +34,7 @@ route({
 });
 
 route({
-  method: 'get', path: '/operations/:id', summary: 'Operation with its movements', auth: ['SUPERADMIN', 'STOCK_MANAGER', 'VIEWER'], params: idParams,
+  method: 'get', path: '/operations/:id', summary: 'Operation with its movements', auth: READERS, params: idParams,
   handler: async ({ params }) => {
     const op = await Operation.findById(params.id).select('-idempotencyKey').lean();
     if (!op) throw notFound('operation');
@@ -55,9 +54,9 @@ route({
   },
 });
 
-// ---- Correction requests: requested by managers, decided by a superadmin
+// ---- Correction requests: recorded with a reason, then decided
 route({
-  method: 'get', path: '/corrections', summary: 'List correction requests', auth: WRITERS, query: z.strictObject({ ...pageQuery, status: z.enum(['PENDING', 'APPROVED', 'REJECTED']).optional() }),
+  method: 'get', path: '/corrections', summary: 'List correction requests', auth: ADMIN, query: z.strictObject({ ...pageQuery, status: z.enum(['PENDING', 'APPROVED', 'REJECTED']).optional() }),
   handler: async ({ query: q }) => {
     const f = q.status ? { status: q.status } : {};
     const [rows, total] = await Promise.all([Correction.find(f).sort({ createdAt: -1 }).skip((q.page - 1) * q.limit).limit(q.limit).populate('product', 'currentStock baseUnit packageType unitsPerPackage').lean(), Correction.countDocuments(f)]);
@@ -65,7 +64,7 @@ route({
   },
 });
 route({
-  method: 'post', path: '/corrections', summary: 'Request a correction or a cancellation', auth: WRITERS, status: 201, idempotent: true,
+  method: 'post', path: '/corrections', summary: 'Request a correction or a cancellation', auth: ADMIN, status: 201, idempotent: true,
   body: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('ADJUSTMENT'), productId: objectId, direction: z.enum(['IN', 'OUT']), packages: count.default(0), pieces: count.default(0), reason }),
     z.strictObject({ kind: z.literal('REVERSAL'), operationId: objectId, reason }),
@@ -126,9 +125,9 @@ route({
 
 // ---- Ledger integrity
 route({ method: 'get', path: '/integrity', summary: 'Latest integrity reports', auth: ADMIN, query: z.strictObject({ ...cursorQuery, healthy: boolQuery.optional() }), handler: ({ query }) => IntegrityReport.find(query.healthy === undefined ? {} : { healthy: query.healthy }).sort({ createdAt: -1 }).limit(query.limit).lean().exec() });
-route({ method: 'post', path: '/integrity/check', summary: 'Reconcile balances with the ledger now', auth: ADMIN, status: 201, handler: ({ user }) => runReconciliation('MANUAL', user) });
+route({ method: 'post', path: '/integrity/check', summary: 'Reconcile balances with the ledger now', auth: ADMIN, limit: LIMITS.HEAVY, status: 201, handler: ({ user }) => runReconciliation('MANUAL', user) });
 route({
-  method: 'post', path: '/integrity/repair', summary: 'Rebuild one stored balance from the ledger (technical repair, audited)', auth: ADMIN, body: z.strictObject({ productId: objectId, reason: requiredText(300).min(10) }),
+  method: 'post', path: '/integrity/repair', summary: 'Rebuild one stored balance from the ledger (technical repair, audited)', auth: ADMIN, limit: LIMITS.HEAVY, body: z.strictObject({ productId: objectId, reason: requiredText(300).min(10) }),
   handler: async ({ body, user, requestId, req }) => {
     const repair = await rebuildBalance(body.productId, body.reason, { id: user.id, name: user.name, requestId, ip: req.ip });
     return { repair, report: await runReconciliation('MANUAL', user) };

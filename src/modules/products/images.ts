@@ -1,5 +1,6 @@
 import express, { Router, type Request } from 'express';
 import { AppError } from '../../lib/errors.js';
+import { limiter, LIMITS } from '../../lib/rate-limit.js';
 import { randomToken } from '../../lib/util.js';
 import { Image } from '../../models/index.js';
 
@@ -25,9 +26,10 @@ export const deleteImage = async (key: string | null) => { if (key) await Image.
 
 /** <img> cannot send a bearer token, so images are addressed by an unguessable 192-bit key instead. */
 export const imageRouter = Router();
-imageRouter.get('/:key', async (req, res, next) => {
+imageRouter.get('/:key', limiter(LIMITS.IMAGES), async (req, res, next) => {
   try {
-    const img = /^[A-Za-z0-9_-]{32}$/.test(req.params.key) ? await Image.findOne({ key: req.params.key }) : null;
+    const { key } = req.params;
+    const img = typeof key === 'string' && /^[A-Za-z0-9_-]{32}$/.test(key) ? await Image.findOne({ key }) : null;
     if (!img) throw new AppError('NOT_FOUND');
     res.set({ 'Content-Type': img.contentType, 'Cache-Control': 'public, max-age=31536000, immutable', 'Cross-Origin-Resource-Policy': 'cross-origin' }).send(img.data);
   } catch (e) { next(e); }

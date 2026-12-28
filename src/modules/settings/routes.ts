@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { env } from '../../config/env.js';
+import { LIMITS } from '../../lib/rate-limit.js';
 import { createModule, requiredText, text } from '../../lib/http.js';
 import { CURRENCIES } from '../../lib/money.js';
 import { isValidTimezone } from '../../lib/time.js';
@@ -33,9 +34,8 @@ route({
     return getSettings();
   },
 });
-router.use('/logo', imageBody);
 route({
-  method: 'put', path: '/logo', summary: 'Upload the business logo', auth: ['SUPERADMIN'],
+  method: 'put', path: '/logo', summary: 'Upload the business logo', auth: ['SUPERADMIN'], limit: LIMITS.HEAVY, rawBody: imageBody,
   handler: async ({ req, user, requestId }) => {
     const old = (await getSettings()).logoKey;
     const logoKey = await storeImage(req);

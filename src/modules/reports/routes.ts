@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { AppError, notFound } from '../../lib/errors.js';
+import { LIMITS } from '../../lib/rate-limit.js';
 import { createModule, idParams, objectId, pageMeta, pageQuery } from '../../lib/http.js';
 import { dayOf, daysBetween, isoDay, PERIODS, resolvePeriod } from '../../lib/time.js';
-import { MOVEMENT_TYPES, ROLES } from '../../models/constants.js';
+import { MOVEMENT_TYPES, READERS } from '../../models/constants.js';
 import { Movement, Product, type ISettings } from '../../models/index.js';
 import { productDto, type PopulatedProduct } from '../products/service.js';
 import { getSettings } from '../settings/service.js';
@@ -27,7 +28,7 @@ const params = z.strictObject({ id: z.enum(REPORT_IDS) });
 const periodDto = (q: ReportQuery) => ({ from: q.period.from, to: q.period.to, days: q.period.days });
 
 route({
-  method: 'get', path: '/sheet/:id', summary: 'Product stock sheet (fiche de stock)', auth: ROLES, params: idParams, query: z.strictObject({ ...pageQuery, period: filters.period, from: filters.from, to: filters.to, order: z.enum(['asc', 'desc']).default('desc') }),
+  method: 'get', path: '/sheet/:id', summary: 'Product stock sheet (fiche de stock)', auth: READERS, params: idParams, query: z.strictObject({ ...pageQuery, period: filters.period, from: filters.from, to: filters.to, order: z.enum(['asc', 'desc']).default('desc') }),
   handler: async ({ params: p, query, user }) => {
     const s = await getSettings();
     const q = toQuery(query, s);
@@ -41,7 +42,7 @@ route({
   },
 });
 route({
-  method: 'get', path: '/:id', summary: 'Run a report', auth: ROLES, params, query: z.strictObject({ ...pageQuery, ...filters }),
+  method: 'get', path: '/:id', summary: 'Run a report', auth: READERS, params, query: z.strictObject({ ...pageQuery, ...filters }),
   handler: async ({ params: p, query, user }) => {
     const { def, columns, settings } = resolveReport(p.id, user.role, await getSettings());
     const q = toQuery(query, settings);
@@ -51,7 +52,7 @@ route({
   },
 });
 route({
-  method: 'get', path: '/:id/export', summary: 'Export a report to PDF or Excel', auth: ROLES, raw: true, params, query: z.strictObject({ ...filters, format: z.enum(['pdf', 'xlsx']), lang: z.enum(['fr', 'en']).default('fr') }),
+  method: 'get', path: '/:id/export', summary: 'Export a report to PDF or Excel', auth: READERS, limit: LIMITS.HEAVY, raw: true, params, query: z.strictObject({ ...filters, format: z.enum(['pdf', 'xlsx']), lang: z.enum(['fr', 'en']).default('fr') }),
   handler: async ({ params: p, query, user, res }) => {
     const { def, columns, settings } = resolveReport(p.id, user.role, await getSettings());
     const input = { id: p.id, def, columns, query: toQuery(query, settings), settings, lang: query.lang, userName: user.name, sort: query.sort, order: query.order };

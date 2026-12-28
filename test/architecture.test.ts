@@ -21,6 +21,18 @@ describe('architecture', () => {
     expect(registry.length).toBeGreaterThan(50);
     expect(Object.values(paths).reduce((n, p) => n + Object.keys(p).length, 0)).toBe(registry.length);
   });
+  it('opens to stock managers only the routes that never return a stock figure', async () => {
+    const open = registry.filter((r) => r.auth !== 'public' && r.auth.includes('STOCK_MANAGER')).map((r) => `${r.method} ${r.path}`).sort();
+    expect(open).toEqual(['get /auth/me', 'get /products/options', 'get /products/options/lookup', 'get /settings', 'get /submissions', 'post /auth/activity', 'post /auth/change-password', 'post /submissions']);
+    const manager = await client('STOCK_MANAGER');
+    const id = 'a'.repeat(24);
+    const closed = registry.filter((r) => r.auth !== 'public' && !r.auth.includes('STOCK_MANAGER'));
+    expect(closed.length).toBeGreaterThan(40);
+    for (const r of closed) {
+      const path = r.path.replace(':productId', id).replace(':id', r.path.startsWith('/reports/:id') ? 'inventory' : id);
+      expect((await manager.call(r.method as 'get', path)).status, `manager ${r.method} ${path}`).toBe(403);
+    }
+  });
   it('rejects anonymous callers on every protected route and forbids viewers where not listed', async () => {
     const viewer = await client('VIEWER');
     const id = 'a'.repeat(24);

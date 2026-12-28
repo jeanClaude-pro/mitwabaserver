@@ -1,0 +1,137 @@
+name: Server CI/CD
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+  schedule:
+    - cron: '47 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Server security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    concurrency:
+      group: ${{ github.workflow }}-audit-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+      - name: Check tracked files for environment secrets
+        id: secrets
+        run: |
+          set -euo pipefail
+          files="$(git ls-files -- ':(glob)**/.env' ':(glob)**/.env.*' ':(exclude,glob)**/.env.example')"
+          if [[ -n "$files" ]]; then
+            echo '::error::A private .env file is tracked. Remove it and rotate any exposed credentials.'
+            exit 1
+          fi
+          status=0
+          git grep -IlE -e '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----' -e '^JWT_ACCESS_SECRET=[^[:space:]]' -e 'mongodb(\+srv)?://[^ /:@]+:[^ /@]+@' -e 'gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}' -- . ':!package-lock.json' ':!.env.example' > "$RUNNER_TEMP/secret-paths" || status=$?
+          if [[ "$status" != 1 ]]; then
+            echo '::error::Possible committed credential or source scan failure. Inspect the tracked files locally.'
+            exit 1
+          fi
+      - name: Audit production dependencies
+        id: production_audit
+        run: npm audit --omit=dev --audit-level=high
+      - name: Audit full dependency tree
+        id: full_audit
+        if: ${{ !cancelled() }}
+        run: npm audit --audit-level=high
+      - name: Summarize security checks
+        if: ${{ always() }}
+        run: |
+          {
+            echo '### Server security'
+            echo '- Tracked secret checks: ${{ steps.secrets.outcome }}'
+            echo '- Production dependency audit: ${{ steps.production_audit.outcome }}'
+            echo '- Full dependency audit: ${{ steps.full_audit.outcome }}'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  validate:
+    name: Server validation
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: ${{ github.workflow }}-validation-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      MONGOMS_VERSION: 8.3.16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies
+        id: install
+        run: npm ci --no-audit
+      - name: Lint
+        id: lint
+        run: npm run lint
+      - name: Type-check
+        id: types
+        run: npm run typecheck
+      - name: Build the production server
+        id: build
+        run: npm run build
+      - name: Test transactions, analytics and production startup
+        id: tests
+        env:
+          MONGOMS_DOWNLOAD_DIR: ${{ runner.temp }}/mongodb-binaries
+        run: npm run test:ci
+      - name: Summarize validation
+        if: ${{ always() }}
+        run: |
+          {
+            echo '### Server validation'
+            echo '| Check | Outcome |'
+            echo '| --- | --- |'
+            echo '| Install | ${{ steps.install.outcome }} |'
+            echo '| Lint | ${{ steps.lint.outcome }} |'
+            echo '| Types | ${{ steps.types.outcome }} |'
+            echo '| Tests | ${{ steps.tests.outcome }} |'
+            echo '| Build | ${{ steps.build.outcome }} |'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy Render API
+    needs: [validate, audit]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: production
+    concurrency:
+      group: server-production
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Deploy and verify the published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          RENDER_SERVICE_URL: ${{ vars.RENDER_SERVICE_URL }}
+        run: bash scripts/deploy-render.sh
+      - name: Summarize the deployment check
+        if: ${{ always() }}
+        run: echo "Deployment and verification step outcome is ${{ steps.release.outcome }}." >> "$GITHUB_STEP_SUMMARY"

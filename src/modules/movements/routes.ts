@@ -2,14 +2,14 @@ import { z } from 'zod';
 import { createModule, cursorQuery, objectId, Paged } from '../../lib/http.js';
 import { isoDay, dayStart, addDays } from '../../lib/time.js';
 import { decodeCursor, encodeCursor } from '../../lib/util.js';
-import { MOVEMENT_TYPES, ROLES } from '../../models/constants.js';
+import { MOVEMENT_TYPES, READERS } from '../../models/constants.js';
 import { Movement, type IMovement } from '../../models/index.js';
 import { matchMovements } from '../analytics/definitions.js';
 import { getSettings } from '../settings/service.js';
 
 const { router, route } = createModule('/movements');
 route({
-  method: 'get', path: '/', summary: 'Movement history (cursor pagination)', auth: ROLES,
+  method: 'get', path: '/', summary: 'Movement history (cursor pagination)', auth: READERS,
   query: z.strictObject({ ...cursorQuery, type: z.enum(MOVEMENT_TYPES).optional(), productId: objectId.optional(), categoryId: objectId.optional(), supplierId: objectId.optional(), userId: objectId.optional(), from: isoDay.optional(), to: isoDay.optional() }),
   handler: async ({ query: q }) => {
     const tz = (await getSettings()).timezone;

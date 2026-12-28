@@ -24,6 +24,8 @@ export interface OperationLine {
 export interface OperationInput {
   type: keyof typeof DIRECTION; lines: OperationLine[]; reason?: string | undefined; externalReference?: string | undefined;
   actor: Actor; reference: string; idempotencyKey?: string | null; correctionId?: Types.ObjectId | undefined;
+  /** A confirmed submission: the ledger names the person who did the operation, the audit log also names who confirmed it. */
+  submission?: { id: Types.ObjectId; by: { id: string; name: string } } | undefined;
 }
 export interface OperationResultLine {
   movementId: string; productId: string; productName: string; sku: string; quantity: number; stockBefore: number; stockAfter: number; stockStatus: StockStatus;
@@ -72,7 +74,7 @@ async function loadProducts(ids: string[], session: ClientSession): Promise<Map<
   return new Map(rows.map((p) => [p._id.toHexString(), p]));
 }
 
-interface PostOptions { type: MovementType; reference: string; reason: string; externalReference: string; actor: Actor; idempotencyKey: string | null; reversalOf?: Types.ObjectId; stocktaking?: Types.ObjectId; correction?: Types.ObjectId | undefined }
+interface PostOptions { type: MovementType; reference: string; reason: string; externalReference: string; actor: Actor; idempotencyKey: string | null; reversalOf?: Types.ObjectId; stocktaking?: Types.ObjectId; correction?: Types.ObjectId | undefined; submission?: OperationInput['submission'] }
 
 /** Applies the planned lines atomically within the caller's transaction. */
 async function post(session: ClientSession, opt: PostOptions, plans: { productId: string; plan: (p: IProduct) => Plan }[]): Promise<OperationResult> {
@@ -99,6 +101,7 @@ async function post(session: ClientSession, opt: PostOptions, plans: { productId
   const latest = [...products.values()].reduce((m, p) => Math.max(m, p.lastMovementAt?.getTime() ?? 0), 0);
   const now = new Date(Math.max(Date.now(), latest)); // ledger time never runs backwards for a product
   const operationId = new Movement()._id;
+  const author = opt.submission?.by ?? opt.actor;
   const movements: Omit<IMovement, '_id'>[] = [];
   for (const { id, plan } of steps) {
     const p = products.get(id) as IProduct;
@@ -115,20 +118,20 @@ async function post(session: ClientSession, opt: PostOptions, plans: { productId
     movements.push({
       operation: operationId, reference: opt.reference, product: p._id, productName: p.name, sku: p.sku, category: p.category, supplier: p.supplier,
       type: plan.type, effectiveType: plan.effectiveType, seq: updated.stockVersion, quantity: plan.delta, stockBefore: p.currentStock, stockAfter: updated.currentStock, baseUnit: p.baseUnit, entered: plan.entered,
-      reason: opt.reason, externalReference: opt.externalReference, user: oid(opt.actor.id), userName: opt.actor.name, idempotencyKey: opt.idempotencyKey, ...(plan.reversalOf ? { reversalOf: plan.reversalOf } : {}),
+      reason: opt.reason, externalReference: opt.externalReference, user: oid(author.id), userName: author.name, idempotencyKey: opt.idempotencyKey, ...(plan.reversalOf ? { reversalOf: plan.reversalOf } : {}),
       currency: cost !== null || plan.revenue !== null ? p.currency : null, costValueMinor: cost, valueAfterMinor: after, revenueMinor: plan.revenue, createdAt: now,
     });
   }
   const operation: Omit<IOperation, '_id'> & { _id: Types.ObjectId } = {
-    _id: operationId, reference: opt.reference, type: opt.type, lineCount: movements.length, reason: opt.reason, externalReference: opt.externalReference, user: oid(opt.actor.id), userName: opt.actor.name,
-    idempotencyKey: opt.idempotencyKey, reversalOf: opt.reversalOf ?? null, reversedBy: null, ...(opt.stocktaking ? { stocktaking: opt.stocktaking } : {}), ...(opt.correction ? { correction: opt.correction } : {}), createdAt: now,
+    _id: operationId, reference: opt.reference, type: opt.type, lineCount: movements.length, reason: opt.reason, externalReference: opt.externalReference, user: oid(author.id), userName: author.name,
+    idempotencyKey: opt.idempotencyKey, reversalOf: opt.reversalOf ?? null, reversedBy: null, ...(opt.stocktaking ? { stocktaking: opt.stocktaking } : {}), ...(opt.correction ? { correction: opt.correction } : {}), ...(opt.submission ? { submission: opt.submission.id } : {}), createdAt: now,
   };
   await Operation.create([operation], { session });
   const saved = await Movement.insertMany(movements, { session });
   for (const p of products.values()) await syncStockAlert(p, session);
   await audit({
     user: opt.actor, action: `STOCK_${opt.type}`, resource: 'OPERATION', resourceId: operationId.toHexString(), requestId: opt.actor.requestId ?? '', ip: opt.actor.ip ?? '',
-    after: { reference: opt.reference, reason: opt.reason, lines: movements.slice(0, 50).map((m) => ({ product: m.productName, quantity: m.quantity, stockBefore: m.stockBefore, stockAfter: m.stockAfter })), lineCount: movements.length },
+    after: { reference: opt.reference, reason: opt.reason, ...(opt.submission ? { submittedBy: opt.submission.by.name } : {}), lines: movements.slice(0, 50).map((m) => ({ product: m.productName, quantity: m.quantity, stockBefore: m.stockBefore, stockAfter: m.stockAfter })), lineCount: movements.length },
   }, session);
   return {
     operationId: operationId.toHexString(), reference: opt.reference, type: opt.type, createdAt: now.toISOString(),
@@ -149,7 +152,7 @@ export async function postOperation(session: ClientSession, input: OperationInpu
   const { financeEnabled } = await getSettings();
   const sign = DIRECTION[input.type];
   return post(session, {
-    type: input.type, reference: input.reference, reason, externalReference: input.externalReference ?? '', actor: input.actor, idempotencyKey: input.idempotencyKey ?? null, correction: input.correctionId,
+    type: input.type, reference: input.reference, reason, externalReference: input.externalReference ?? '', actor: input.actor, idempotencyKey: input.idempotencyKey ?? null, correction: input.correctionId, submission: input.submission,
   }, input.lines.map((l) => ({
     productId: l.productId,
     plan: (p) => {

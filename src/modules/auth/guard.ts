@@ -5,6 +5,7 @@ import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
 import { Session, User } from '../../models/index.js';
 import type { Role } from '../../models/constants.js';
+import { sessionProblem } from './session-policy.js';
 
 export interface AuthUser { id: string; name: string; email: string; role: Role; sessionId: string; mustChangePassword: boolean }
 
@@ -33,8 +34,10 @@ export async function authenticate(req: Request): Promise<AuthUser> {
   }
   const [user, session] = await Promise.all([
     User.findById(c.sub).select('name email role active mustChangePassword').lean(),
-    Session.findOne({ _id: c.sid, user: c.sub, revokedAt: null, expiresAt: { $gt: new Date() } }).select('_id').lean(),
+    Session.findOne({ _id: c.sid, user: c.sub }).select('revokedAt revokedReason expiresAt lastActivityAt').lean(),
   ]);
-  if (!user?.active || !session) throw new AppError('SESSION_EXPIRED');
+  const problem = sessionProblem(session);
+  if (problem) throw new AppError(problem);
+  if (!user?.active || !user.role) throw new AppError('SESSION_EXPIRED');
   return { id: c.sub, name: user.name, email: user.email, role: user.role, sessionId: c.sid, mustChangePassword: user.mustChangePassword };
 }

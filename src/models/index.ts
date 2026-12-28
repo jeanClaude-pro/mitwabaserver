@@ -11,14 +11,14 @@ const appendOnly = { timestamps: { createdAt: false, updatedAt: false }, version
 
 // ---------- Users & sessions
 export interface IUser {
-  _id: Id; name: string; email: string; passwordHash: string; role: Role; active: boolean; mustChangePassword: boolean;
-  /** Signed up but not reviewed yet: `role` is only the role asked for, and the account cannot sign in. */
+  _id: Id; name: string; email: string; passwordHash: string; role: Role | null; active: boolean; mustChangePassword: boolean;
+  /** Signed up but not reviewed yet: the account has no role until a superadmin gives one, and cannot sign in. */
   pending: boolean;
   failedLogins: number; lockUntil: Date | null; lastLoginAt: Date | null; createdAt: Date; updatedAt: Date;
 }
 const userSchema = new Schema<IUser>({
   name: { type: String, required: true, trim: true }, email: { type: String, required: true, lowercase: true, trim: true },
-  passwordHash: { type: String, required: true, select: false }, role: { type: String, enum: C.ROLES, required: true },
+  passwordHash: { type: String, required: true, select: false }, role: { type: String, enum: [...C.ROLES, null], default: null, required: function (this: { pending?: boolean }) { return !this.pending; } },
   active: { type: Boolean, default: true }, mustChangePassword: { type: Boolean, default: false }, pending: { type: Boolean, default: false },
   failedLogins: { type: Number, default: 0 }, lockUntil: { type: Date, default: null }, lastLoginAt: { type: Date, default: null },
 }, opts);
@@ -27,10 +27,13 @@ export const User = model<IUser>('User', userSchema);
 
 export interface ISession {
   _id: Id; user: Id; tokenHash: string; previousHash: string | null; rotatedAt: Date; userAgent: string; ip: string;
+  /** Last action by the person, not by the app's background requests. */
+  lastActivityAt: Date | null;
   revokedAt: Date | null; revokedReason: string | null; expiresAt: Date; createdAt: Date;
 }
 const sessionSchema = new Schema<ISession>({
   user: ref('User', true), tokenHash: { type: String, required: true }, previousHash: { type: String, default: null },
+  lastActivityAt: { type: Date, default: null },
   rotatedAt: { type: Date, required: true }, userAgent: { type: String, default: '' }, ip: { type: String, default: '' },
   revokedAt: { type: Date, default: null }, revokedReason: { type: String, default: null }, expiresAt: { type: Date, required: true },
 }, opts);
@@ -91,19 +94,20 @@ export const Image = model<IImage>('Image', imageSchema);
 export interface IEntered { packages: number; pieces: number; packageType: PackageType | null; unitsPerPackage: number }
 export interface IOperation {
   _id: Id; reference: string; type: MovementType; lineCount: number; reason: string; externalReference: string; user: Id; userName: string;
-  idempotencyKey: string | null; reversalOf: Id | null; reversedBy: Id | null; stocktaking?: Id | undefined; correction?: Id | undefined; createdAt: Date;
+  idempotencyKey: string | null; reversalOf: Id | null; reversedBy: Id | null; stocktaking?: Id | undefined; correction?: Id | undefined; submission?: Id | undefined; createdAt: Date;
 }
 const operationSchema = new Schema<IOperation>({
   reference: { type: String, required: true }, type: { type: String, enum: C.MOVEMENT_TYPES, required: true }, lineCount: { type: Number, required: true },
   reason: { type: String, default: '' }, externalReference: { type: String, default: '' }, user: ref('User', true), userName: { type: String, required: true },
   idempotencyKey: { type: String, default: null }, reversalOf: ref('Operation'), reversedBy: ref('Operation'),
-  stocktaking: { type: Schema.Types.ObjectId, ref: 'Stocktaking' }, correction: { type: Schema.Types.ObjectId, ref: 'Correction' }, createdAt: { type: Date, required: true },
+  stocktaking: { type: Schema.Types.ObjectId, ref: 'Stocktaking' }, correction: { type: Schema.Types.ObjectId, ref: 'Correction' }, submission: { type: Schema.Types.ObjectId, ref: 'Submission' }, createdAt: { type: Date, required: true },
 }, appendOnly);
 operationSchema.index({ reference: 1 }, { unique: true });
 operationSchema.index({ createdAt: -1, _id: -1 });
 operationSchema.index({ reversalOf: 1 }, { unique: true, partialFilterExpression: { reversalOf: { $type: 'objectId' } } });
 operationSchema.index({ stocktaking: 1 }, { unique: true, partialFilterExpression: { stocktaking: { $type: 'objectId' } } });
 operationSchema.index({ correction: 1 }, { unique: true, partialFilterExpression: { correction: { $type: 'objectId' } } });
+operationSchema.index({ submission: 1 }, { unique: true, partialFilterExpression: { submission: { $type: 'objectId' } } });
 export const Operation = model<IOperation>('Operation', operationSchema);
 
 export interface IMovement {
@@ -155,6 +159,25 @@ const correctionSchema = new Schema<ICorrection>({
 }, opts);
 correctionSchema.index({ status: 1, createdAt: -1 });
 export const Correction = model<ICorrection>('Correction', correctionSchema);
+
+/** An operation reported by a stock manager. It changes nothing until a superadmin confirms it. */
+export interface ISubmissionLine { product: Id; productName: string; sku: string; baseUnit: BaseUnit; quantity: number; entered: IEntered }
+export interface ISubmission {
+  _id: Id; reference: string; type: MovementType; lines: ISubmissionLine[]; reason: string; externalReference: string; status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  submittedBy: Id; submittedByName: string; decidedBy: Id | null; decidedByName: string; decidedAt: Date | null; decisionNote: string; resultOperation: Id | null; resultReference: string; createdAt: Date;
+}
+const submissionSchema = new Schema<ISubmission>({
+  reference: { type: String, required: true }, type: { type: String, enum: C.DIRECT_OPERATIONS, required: true }, reason: { type: String, default: '' }, externalReference: { type: String, default: '' }, status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING' },
+  lines: { type: [new Schema<ISubmissionLine>({
+    product: ref('Product', true), productName: { type: String, required: true }, sku: { type: String, required: true }, baseUnit: { type: String, enum: C.BASE_UNITS, required: true }, quantity: int({ required: true, min: 1 }),
+    entered: { type: new Schema<IEntered>({ packages: Number, pieces: Number, packageType: { type: String, default: null }, unitsPerPackage: Number }, { _id: false }), required: true },
+  }, { _id: false })], required: true },
+  submittedBy: ref('User', true), submittedByName: { type: String, required: true }, decidedBy: ref('User'), decidedByName: { type: String, default: '' }, decidedAt: { type: Date, default: null }, decisionNote: { type: String, default: '' }, resultOperation: ref('Operation'), resultReference: { type: String, default: '' },
+}, opts);
+submissionSchema.index({ reference: 1 }, { unique: true });
+submissionSchema.index({ status: 1, createdAt: -1 });
+submissionSchema.index({ submittedBy: 1, createdAt: -1 });
+export const Submission = model<ISubmission>('Submission', submissionSchema);
 
 // ---------- Stocktaking
 export interface IStocktaking {
@@ -253,7 +276,14 @@ const pushSchema = new Schema<IPushSubscription>({ user: ref('User', true), role
 pushSchema.index({ endpoint: 1 }, { unique: true });
 export const PushSubscription = model<IPushSubscription>('PushSubscription', pushSchema);
 
-export const ALL_MODELS = [User, Session, Category, Supplier, Product, Image, Operation, Movement, Correction, Stocktaking, StocktakingItem, Alert, AuditLog, Settings, Idempotency, Counter, IntegrityReport, ImportBatch, PushSubscription] as const;
+export const ALL_MODELS = [User, Session, Category, Supplier, Product, Image, Operation, Movement, Submission, Correction, Stocktaking, StocktakingItem, Alert, AuditLog, Settings, Idempotency, Counter, IntegrityReport, ImportBatch, PushSubscription] as const;
+
+export async function createIndexes(): Promise<void> {
+  for (const model of ALL_MODELS) {
+    await model.createCollection();
+    await model.createIndexes();
+  }
+}
 
 export async function syncIndexes(): Promise<void> {
   for (const m of ALL_MODELS) {

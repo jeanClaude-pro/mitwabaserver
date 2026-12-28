@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:ci": "vitest run && node scripts/smoke-start.mjs",
     "test:watch": "vitest",
     "format": "prettier --write src test",
     "db:indexes": "tsx src/scripts/sync-indexes.ts",
@@ -61,7 +62,12 @@
   },
   "private": true,
   "engines": {
-    "node": ">=22"
+    "node": "26.x"
+  },
+  "allowScripts": {
+    "argon2": true,
+    "esbuild": true,
+    "mongodb-memory-server": false
   },
   "overrides": {
     "unzipper": "^0.12.5",

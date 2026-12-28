@@ -2,9 +2,10 @@ import { z } from 'zod';
 import { inTransaction } from '../../db/connect.js';
 import { AppError, notFound } from '../../lib/errors.js';
 import { createModule, idParams, objectId, Paged, pageMeta, pageQuery, requiredText, text } from '../../lib/http.js';
+import { LIMITS } from '../../lib/rate-limit.js';
 import { mulDivRound } from '../../lib/money.js';
 import { escapeRegex, oid } from '../../lib/util.js';
-import { ROLES, STOCKTAKING_STATUS, type StocktakingStatus } from '../../models/constants.js';
+import { ADMIN, READERS, STOCKTAKING_STATUS, type StocktakingStatus } from '../../models/constants.js';
 import { Category, Product, Stocktaking, StocktakingItem } from '../../models/index.js';
 import { dispatchPush, raiseAlert, resolveAlert } from '../alerts/service.js';
 import { audit } from '../audit/service.js';
@@ -19,7 +20,6 @@ import { stocktakingFigures } from '../reports/registry.js';
  * Products that moved between count and approval are listed for review and need an explicit confirmation.
  */
 const { router, route } = createModule('/stocktaking');
-const WRITERS = ['SUPERADMIN', 'STOCK_MANAGER'] as const;
 const count = z.number().int().min(0).max(100_000_000);
 
 const movedSinceCount = (id: string) => StocktakingItem.aggregate<{ product: string; productName: string }>([
@@ -40,11 +40,11 @@ async function transition(id: string, from: StocktakingStatus[], set: object, us
 }
 
 route({
-  method: 'get', path: '/', summary: 'List stocktaking sessions', auth: ROLES, query: z.strictObject({ ...pageQuery, status: z.enum(STOCKTAKING_STATUS).optional() }),
+  method: 'get', path: '/', summary: 'List stocktaking sessions', auth: READERS, query: z.strictObject({ ...pageQuery, status: z.enum(STOCKTAKING_STATUS).optional() }),
   handler: async ({ query: q }) => { const f = q.status ? { status: q.status } : {}; const [rows, total] = await Promise.all([Stocktaking.find(f).sort({ createdAt: -1 }).skip((q.page - 1) * q.limit).limit(q.limit).lean(), Stocktaking.countDocuments(f)]); return new Paged(rows, pageMeta(q.page, q.limit, total)); },
 });
 route({
-  method: 'post', path: '/', summary: 'Create a session for all products or one category', auth: WRITERS, status: 201, body: z.strictObject({ title: requiredText(120), categoryId: objectId.nullable().default(null) }),
+  method: 'post', path: '/', summary: 'Create a session for all products or one category', auth: ADMIN, status: 201, body: z.strictObject({ title: requiredText(120), categoryId: objectId.nullable().default(null) }),
   handler: async ({ body, user, requestId }) => {
     const category = body.categoryId ? await Category.findById(body.categoryId).lean() : null;
     if (body.categoryId && !category) throw notFound('category');
@@ -61,9 +61,9 @@ route({
     return details(s._id.toHexString());
   },
 });
-route({ method: 'get', path: '/:id', summary: 'Session summary', auth: ROLES, params: idParams, handler: ({ params }) => details(params.id) });
+route({ method: 'get', path: '/:id', summary: 'Session summary', auth: READERS, params: idParams, handler: ({ params }) => details(params.id) });
 route({
-  method: 'get', path: '/:id/items', summary: 'Items to count or review', auth: ROLES, params: idParams, query: z.strictObject({ ...pageQuery, search: z.string().trim().max(80).optional(), filter: z.enum(['ALL', 'UNCOUNTED', 'COUNTED', 'DIFFERENT']).default('ALL'), productId: objectId.optional() }),
+  method: 'get', path: '/:id/items', summary: 'Items to count or review', auth: READERS, params: idParams, query: z.strictObject({ ...pageQuery, search: z.string().trim().max(80).optional(), filter: z.enum(['ALL', 'UNCOUNTED', 'COUNTED', 'DIFFERENT']).default('ALL'), productId: objectId.optional() }),
   handler: async ({ params, query: q }) => {
     const rx = q.search ? new RegExp(escapeRegex(q.search), 'i') : null;
     const match = { session: oid(params.id), ...(q.productId ? { product: oid(q.productId) } : {}), ...(rx ? { $or: [{ productName: rx }, { sku: rx }] } : {}), ...(q.filter === 'UNCOUNTED' ? { counted: null } : q.filter === 'COUNTED' ? { counted: { $ne: null } } : q.filter === 'DIFFERENT' ? { difference: { $nin: [0, null] } } : {}) };
@@ -75,7 +75,7 @@ route({
   },
 });
 route({
-  method: 'put', path: '/:id/items/:productId', summary: 'Save a physical count', auth: WRITERS, params: z.strictObject({ id: objectId, productId: objectId }), body: z.strictObject({ packages: count.default(0), pieces: count.default(0), seenVersion: z.number().int().min(0), note: text(200).optional() }),
+  method: 'put', path: '/:id/items/:productId', summary: 'Save a physical count', auth: ADMIN, limit: LIMITS.READ, params: z.strictObject({ id: objectId, productId: objectId }), body: z.strictObject({ packages: count.default(0), pieces: count.default(0), seenVersion: z.number().int().min(0), note: text(200).optional() }),
   handler: async ({ params, body, user }) => inTransaction(async (session) => {
     const s = await Stocktaking.findOneAndUpdate({ _id: params.id, status: { $in: ['DRAFT', 'IN_PROGRESS'] } }, { $set: { status: 'IN_PROGRESS' } }, { session, returnDocument: 'after' }).lean();
     if (!s) throw new AppError('INVALID_STATUS');
@@ -92,7 +92,7 @@ route({
   }),
 });
 route({
-  method: 'post', path: '/:id/submit', summary: 'Submit for approval', auth: WRITERS, params: idParams,
+  method: 'post', path: '/:id/submit', summary: 'Submit for approval', auth: ADMIN, params: idParams,
   handler: async ({ params, user, requestId }) => {
     if (!(await StocktakingItem.exists({ session: params.id, counted: { $ne: null } }))) throw new AppError('INVALID_STATUS', 'Nothing was counted');
     const s = await transition(params.id, ['IN_PROGRESS'], { status: 'PENDING_APPROVAL', submittedBy: user.id, submittedAt: new Date() }, user, 'STOCKTAKING_SUBMITTED', requestId);
@@ -102,7 +102,7 @@ route({
   },
 });
 route({
-  method: 'post', path: '/:id/approve', summary: 'Approve and post the corrections', auth: ['SUPERADMIN'], params: idParams, body: z.strictObject({ note: text(300).optional(), acceptMoved: z.boolean().default(false) }),
+  method: 'post', path: '/:id/approve', summary: 'Approve and post the corrections', auth: ADMIN, params: idParams, body: z.strictObject({ note: text(300).optional(), acceptMoved: z.boolean().default(false) }),
   handler: async ({ params, body, user, requestId, req }) => {
     const reference = await nextReference('STOCKTAKING_CORRECTION');
     await inTransaction(async (session) => {
@@ -122,9 +122,9 @@ route({
   },
 });
 route({
-  method: 'post', path: '/:id/reject', summary: 'Reject the count', auth: ['SUPERADMIN'], params: idParams, body: z.strictObject({ note: requiredText(300) }),
+  method: 'post', path: '/:id/reject', summary: 'Reject the count', auth: ADMIN, params: idParams, body: z.strictObject({ note: requiredText(300) }),
   handler: async ({ params, body, user, requestId }) => { await transition(params.id, ['PENDING_APPROVAL'], { status: 'REJECTED', decidedBy: user.id, decidedByName: user.name, decidedAt: new Date(), decisionNote: body.note }, user, 'STOCKTAKING_REJECTED', requestId, body.note); await resolveAlert(`stocktaking:${params.id}`); return details(params.id); },
 });
-route({ method: 'post', path: '/:id/reopen', summary: 'Resume counting after a rejection', auth: WRITERS, params: idParams, handler: async ({ params, user, requestId }) => { await transition(params.id, ['REJECTED'], { status: 'IN_PROGRESS' }, user, 'STOCKTAKING_REOPENED', requestId); return details(params.id); } });
-route({ method: 'post', path: '/:id/cancel', summary: 'Cancel the session', auth: WRITERS, params: idParams, handler: async ({ params, user, requestId }) => { await transition(params.id, ['DRAFT', 'IN_PROGRESS', 'REJECTED'], { status: 'CANCELLED' }, user, 'STOCKTAKING_CANCELLED', requestId); return details(params.id); } });
+route({ method: 'post', path: '/:id/reopen', summary: 'Resume counting after a rejection', auth: ADMIN, params: idParams, handler: async ({ params, user, requestId }) => { await transition(params.id, ['REJECTED'], { status: 'IN_PROGRESS' }, user, 'STOCKTAKING_REOPENED', requestId); return details(params.id); } });
+route({ method: 'post', path: '/:id/cancel', summary: 'Cancel the session', auth: ADMIN, params: idParams, handler: async ({ params, user, requestId }) => { await transition(params.id, ['DRAFT', 'IN_PROGRESS', 'REJECTED'], { status: 'CANCELLED' }, user, 'STOCKTAKING_CANCELLED', requestId); return details(params.id); } });
 export default router;

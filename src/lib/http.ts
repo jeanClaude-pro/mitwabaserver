@@ -1,8 +1,9 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import type { Role } from '../models/constants.js';
 import { authenticate, type AuthUser } from '../modules/auth/guard.js';
 import { AppError } from './errors.js';
+import { limiter, LIMITS, type RateLimit } from './rate-limit.js';
 
 type Schema = z.ZodType;
 type Out<S> = S extends Schema ? z.output<S> : undefined;
@@ -19,6 +20,10 @@ export interface RouteDef<B extends Schema | undefined, Q extends Schema | undef
   auth: 'public' | readonly Role[];
   /** Reachable while a password change is still required. */
   allowPasswordPending?: boolean;
+  /** Calls allowed per caller. Defaults to LIMITS.READ for get and LIMITS.WRITE for the rest, so no route is without one. */
+  limit?: RateLimit;
+  /** Parser for a file sent as the body. It runs after the role check, so strangers cannot make the server read files. */
+  rawBody?: RequestHandler;
   /** Requires an Idempotency-Key header. */
   idempotent?: boolean;
   /** The handler writes the response itself (files, streams). */
@@ -31,7 +36,7 @@ export interface RouteDef<B extends Schema | undefined, Q extends Schema | undef
 }
 
 export interface RegisteredRoute {
-  method: string; path: string; summary: string; auth: 'public' | readonly Role[]; idempotent: boolean; raw: boolean;
+  method: string; path: string; summary: string; auth: 'public' | readonly Role[]; idempotent: boolean; raw: boolean; limit: RateLimit;
   body?: Schema | undefined; query?: Schema | undefined; params?: Schema | undefined; tag: string;
 }
 export const registry: RegisteredRoute[] = [];
@@ -55,8 +60,9 @@ export function createModule(prefix: string) {
   const router = Router();
   const tag = prefix.replace('/', '');
   function route<B extends Schema | undefined = undefined, Q extends Schema | undefined = undefined, P extends Schema | undefined = undefined>(def: RouteDef<B, Q, P>) {
-    registry.push({ method: def.method, path: `${prefix}${def.path === '/' ? '' : def.path}`, summary: def.summary, auth: def.auth, idempotent: !!def.idempotent, raw: !!def.raw, body: def.body, query: def.query, params: def.params, tag });
-    router[def.method](def.path, async (req: Request, res: Response, next: NextFunction) => {
+    const limit = def.limit ?? (def.method === 'get' ? LIMITS.READ : LIMITS.WRITE);
+    registry.push({ method: def.method, path: `${prefix}${def.path === '/' ? '' : def.path}`, summary: def.summary, auth: def.auth, idempotent: !!def.idempotent, raw: !!def.raw, limit, body: def.body, query: def.query, params: def.params, tag });
+    router[def.method](def.path, limiter(limit), async (req: Request, res: Response, next: NextFunction) => {
       try {
         let user: AuthUser | undefined;
         if (def.auth !== 'public') {
@@ -64,6 +70,8 @@ export function createModule(prefix: string) {
           if (user.mustChangePassword && !def.allowPasswordPending) throw new AppError('PASSWORD_CHANGE_REQUIRED');
           if (!def.auth.includes(user.role)) throw new AppError('FORBIDDEN');
         }
+        const { rawBody } = def;
+        if (rawBody) await new Promise<void>((resolve, reject) => { void rawBody(req, res, (err?: unknown) => { if (err) reject(err as Error); else resolve(); }); });
         let key = '';
         if (def.idempotent) {
           const k = idemKey.safeParse(req.get('Idempotency-Key'));

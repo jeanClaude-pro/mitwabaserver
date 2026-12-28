@@ -3,16 +3,16 @@ import { z } from 'zod';
 import { inTransaction } from '../../db/connect.js';
 import { AppError, notFound } from '../../lib/errors.js';
 import { createModule, idParams, Paged, pageMeta, pageQuery, requiredText } from '../../lib/http.js';
+import { LIMITS } from '../../lib/rate-limit.js';
 import { escapeRegex } from '../../lib/util.js';
-import { ROLES } from '../../models/constants.js';
+import { ADMIN, ROLES } from '../../models/constants.js';
 import { Counter, PushSubscription, Session, User, type IUser } from '../../models/index.js';
 import { resolveAlert } from '../alerts/service.js';
 import { audit, diff } from '../audit/service.js';
 import { hashPassword, passwordSchema } from '../auth/passwords.js';
 
-const dto = (u: IUser) => ({ id: u._id.toHexString(), name: u.name, email: u.email, role: u.role, active: u.active, pending: u.pending ?? false, mustChangePassword: u.mustChangePassword, lastLoginAt: u.lastLoginAt, createdAt: u.createdAt });
+const dto = (u: IUser) => ({ id: u._id.toHexString(), name: u.name, email: u.email, role: u.pending ? null : u.role, active: u.active, pending: u.pending ?? false, mustChangePassword: u.mustChangePassword, lastLoginAt: u.lastLoginAt, createdAt: u.createdAt });
 const { router, route } = createModule('/users');
-const ADMIN = ['SUPERADMIN'] as const;
 
 /** Touching one shared document makes two simultaneous demotions conflict, so they cannot both see "another admin left". */
 async function assertAdminRemains(session: ClientSession) {
@@ -30,7 +30,7 @@ route({
   },
 });
 route({
-  method: 'post', path: '/', summary: 'Create a user', auth: ADMIN, status: 201, body: z.strictObject({ name: requiredText(100), email: z.email().max(200).toLowerCase(), role: z.enum(ROLES), password: passwordSchema }),
+  method: 'post', path: '/', summary: 'Create a user', auth: ADMIN, limit: LIMITS.HEAVY, status: 201, body: z.strictObject({ name: requiredText(100), email: z.email().max(200).toLowerCase(), role: z.enum(ROLES), password: passwordSchema }),
   handler: async ({ body, user, requestId }) => {
     const u = await User.create({ name: body.name, email: body.email, role: body.role, passwordHash: await hashPassword(body.password), mustChangePassword: true });
     await audit({ user, action: 'USER_CREATED', resource: 'USER', resourceId: u.id as string, after: { name: u.name, email: u.email, role: u.role }, requestId });
@@ -54,12 +54,12 @@ route({
   }),
 });
 route({
-  method: 'post', path: '/:id/approve', summary: 'Approve a sign-up, confirming or changing the requested role', auth: ADMIN, params: idParams, body: z.strictObject({ role: z.enum(ROLES) }),
+  method: 'post', path: '/:id/approve', summary: 'Approve a sign-up and give it a role', auth: ADMIN, params: idParams, body: z.strictObject({ role: z.enum(ROLES) }),
   handler: async ({ params, body, user, requestId }) => inTransaction(async (session) => {
     const before = await User.findOneAndUpdate({ _id: params.id, pending: true }, { $set: { pending: false, active: true, role: body.role } }, { session }).lean();
     if (!before) throw new AppError('ALREADY_PROCESSED');
     await resolveAlert(`user:${params.id}`, session);
-    await audit({ user, action: 'USER_APPROVED', resource: 'USER', resourceId: params.id, before: { requestedRole: before.role }, after: { email: before.email, role: body.role }, requestId }, session);
+    await audit({ user, action: 'USER_APPROVED', resource: 'USER', resourceId: params.id, after: { email: before.email, role: body.role }, requestId }, session);
     return dto({ ...before, pending: false, active: true, role: body.role });
   }),
 });
@@ -69,12 +69,12 @@ route({
     const gone = await User.findOneAndDelete({ _id: params.id, pending: true }, { session }).lean();
     if (!gone) throw new AppError('ALREADY_PROCESSED');
     await resolveAlert(`user:${params.id}`, session);
-    await audit({ user, action: 'USER_REJECTED', resource: 'USER', resourceId: params.id, before: { name: gone.name, email: gone.email, requestedRole: gone.role }, requestId }, session);
+    await audit({ user, action: 'USER_REJECTED', resource: 'USER', resourceId: params.id, before: { name: gone.name, email: gone.email }, requestId }, session);
     return { done: true };
   }),
 });
 route({
-  method: 'post', path: '/:id/reset-password', summary: 'Set a temporary password', auth: ADMIN, params: idParams, body: z.strictObject({ password: passwordSchema }),
+  method: 'post', path: '/:id/reset-password', summary: 'Set a temporary password', auth: ADMIN, limit: LIMITS.HEAVY, params: idParams, body: z.strictObject({ password: passwordSchema }),
   handler: async ({ params, body, user, requestId }) => {
     const u = await User.findOneAndUpdate({ _id: params.id, pending: { $ne: true } }, { $set: { passwordHash: await hashPassword(body.password), mustChangePassword: true, failedLogins: 0, lockUntil: null } }).lean();
     if (!u) throw notFound('user');

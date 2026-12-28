@@ -2,14 +2,14 @@ import { createInterface } from 'node:readline/promises';
 import mongoose from 'mongoose';
 import { z } from 'zod';
 import { connectDb } from '../db/connect.js';
-import { syncIndexes, User } from '../models/index.js';
+import { createIndexes, User } from '../models/index.js';
 import { audit } from '../modules/audit/service.js';
 import { hashPassword, passwordSchema } from '../modules/auth/passwords.js';
 
 /** First account only. Values come from the prompt or SUPERADMIN_NAME / _EMAIL / _PASSWORD; nothing is hardcoded. */
 await connectDb();
 try {
-  await syncIndexes();
+  await createIndexes();
   if (await User.exists({ role: 'SUPERADMIN', active: true })) throw new Error('An active superadmin already exists. Create other accounts from the application.');
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const ask = async (v: string | undefined, q: string) => v ?? (await rl.question(q));

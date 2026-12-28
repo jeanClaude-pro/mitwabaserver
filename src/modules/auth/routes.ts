@@ -1,10 +1,11 @@
 import type { Request, Response } from 'express';
-import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { inTransaction } from '../../db/connect.js';
-import { AppError, duplicateKey, notFound } from '../../lib/errors.js';
-import { createModule, idParams, requiredText } from '../../lib/http.js';
+import { AppError, duplicateKey, type ErrorCode } from '../../lib/errors.js';
+import { createModule, requiredText } from '../../lib/http.js';
+import { limiter, LIMITS } from '../../lib/rate-limit.js';
 import { oid, randomToken, sha256 } from '../../lib/util.js';
 import { MAX_PENDING_USERS, ROLES } from '../../models/constants.js';
 import { Counter, Session, User, type IUser } from '../../models/index.js';
@@ -14,6 +15,7 @@ import { getSettings } from '../settings/service.js';
 import { isFirstAccount } from '../users/first-account.js';
 import { signAccessToken } from './guard.js';
 import { burnTime, hashPassword, passwordSchema, verifyPassword } from './passwords.js';
+import { sessionProblem } from './session-policy.js';
 
 const COOKIE = 'mitwaba_rt';
 const MAX_FAILURES = 5;
@@ -25,11 +27,9 @@ const cookieOptions = { httpOnly: true, secure: env.COOKIE_SECURE, sameSite: env
 const setCookie = (res: Response, sid: string, secret: string, expires: Date) => res.cookie(COOKIE, `${sid}.${secret}`, { ...cookieOptions, expires });
 const profile = (u: Pick<IUser, '_id' | 'name' | 'email' | 'role' | 'mustChangePassword'>) => ({ id: u._id.toHexString(), name: u.name, email: u.email, role: u.role, mustChangePassword: u.mustChangePassword });
 
-export const loginLimiter = rateLimit({
-  // By address and account, on top of the per-account lock, so one person's mistakes do not block colleagues.
-  windowMs: 15 * 60_000, limit: env.NODE_ENV === 'test' ? 1000 : 15,
-  keyGenerator: (req) => { const email: unknown = req.body?.email; return `${ipKeyGenerator(req.ip ?? '')}|${typeof email === 'string' ? email.trim().toLowerCase().slice(0, 200) : ''}`; }, standardHeaders: 'draft-8', legacyHeaders: false, skipSuccessfulRequests: true,
-  handler: (_req, _res, next) => next(new AppError('RATE_LIMITED')),
+/** Failures by address and account, on top of the per-account lock, so one person's mistakes do not block colleagues. */
+const loginLimiter = limiter({ max: 15, minutes: 15 }, {
+  skipSuccessfulRequests: true, keyGenerator: (req) => { const email: unknown = req.body?.email; return `${ipKeyGenerator(req.ip ?? '')}|${typeof email === 'string' ? email.trim().toLowerCase().slice(0, 200) : ''}`; },
 });
 
 /** Cookie-authenticated endpoints need a custom header (impossible in a cross-site form) and a known Origin. */
@@ -46,14 +46,14 @@ function readCookie(req: Request): { sid: string; hash: string } | null {
 
 const { router, route } = createModule('/auth');
 router.use('/login', loginLimiter);
-router.use('/register', rateLimit({ windowMs: 60 * 60_000, limit: env.NODE_ENV === 'test' ? 1000 : 10, standardHeaders: 'draft-8', legacyHeaders: false, handler: (_req, _res, next) => next(new AppError('RATE_LIMITED')) }));
 
 route({
-  method: 'post', path: '/register', summary: 'Create the very first account directly, or ask for an account that needs superadmin approval', auth: 'public', status: 202,
-  body: z.strictObject({ name: requiredText(100), email: z.email().max(200).toLowerCase(), password: passwordSchema, role: z.enum(ROLES) }),
+  method: 'post', path: '/register', summary: 'Create the very first account directly, or ask for an account that needs superadmin approval', auth: 'public', status: 202, limit: LIMITS.SIGN_UP,
+  body: z.strictObject({ name: requiredText(100), email: z.email().max(200).toLowerCase(), password: passwordSchema }),
   handler: async ({ body, req, requestId }) => {
     assertCsrf(req);
-    if (body.role === 'SUPERADMIN' && (await isFirstAccount())) {
+    // Nobody chooses a role here: the first account of a new installation runs it, everyone else waits for a superadmin to give one.
+    if (await isFirstAccount()) {
       const hash = await hashPassword(body.password);
       const created = await inTransaction(async (session) => {
         // Writing one shared document makes two simultaneous first sign-ups conflict: the loser retries, sees the winner, and waits for approval.
@@ -74,10 +74,10 @@ route({
     if (await User.exists({ email: body.email })) return accepted;
     try {
       await inTransaction(async (session) => {
-        const [u] = await User.create([{ name: body.name, email: body.email, role: body.role, passwordHash, active: false, pending: true }], { session });
+        const [u] = await User.create([{ name: body.name, email: body.email, role: null, passwordHash, active: false, pending: true }], { session });
         const id = String(u?._id);
-        await raiseAlert({ type: 'USER_PENDING', dedupeKey: `user:${id}`, severity: 'info', audience: ['SUPERADMIN'], resourceId: id, data: { label: body.name, requestedBy: body.email, role: body.role } }, session);
-        await audit({ user: { id, name: body.name }, action: 'USER_REGISTERED', resource: 'USER', resourceId: id, after: { name: body.name, email: body.email, requestedRole: body.role }, requestId, ip: req.ip ?? '' }, session);
+        await raiseAlert({ type: 'USER_PENDING', dedupeKey: `user:${id}`, severity: 'info', audience: ['SUPERADMIN'], resourceId: id, data: { label: body.name, requestedBy: body.email } }, session);
+        await audit({ user: { id, name: body.name }, action: 'USER_REGISTERED', resource: 'USER', resourceId: id, after: { name: body.name, email: body.email }, requestId, ip: req.ip ?? '' }, session);
       });
     } catch (err) { if (duplicateKey(err)) return accepted; throw err; }
     void dispatchPush();
@@ -86,7 +86,7 @@ route({
 });
 
 route({
-  method: 'post', path: '/login', summary: 'Sign in', auth: 'public', body: z.strictObject({ email: z.string().trim().toLowerCase().max(200), password: z.string().min(1).max(128) }),
+  method: 'post', path: '/login', summary: 'Sign in; closes the session this account has on any other device', auth: 'public', body: z.strictObject({ email: z.string().trim().toLowerCase().max(200), password: z.string().min(1).max(128) }),
   handler: async ({ body, req, res, requestId }) => {
     assertCsrf(req);
     const user = await User.findOne({ email: body.email }).select('+passwordHash').lean();
@@ -103,11 +103,17 @@ route({
     if (!user.active) { await log('FAILURE'); throw new AppError('INVALID_CREDENTIALS'); }
     const secret = randomToken();
     const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_DAYS * 86_400_000);
-    const session = await Session.create({ user: user._id, tokenHash: sha256(secret), rotatedAt: new Date(), userAgent: (req.get('user-agent') ?? '').slice(0, 300), ip: req.ip ?? '', expiresAt });
-    await User.updateOne({ _id: user._id }, { $set: { failedLogins: 0, lockUntil: null, lastLoginAt: new Date() } });
+    const sid = await inTransaction(async (tx) => {
+      const now = new Date();
+      // Writing the user first makes two simultaneous sign-ins conflict: one waits, then closes the other's session.
+      await User.updateOne({ _id: user._id }, { $set: { failedLogins: 0, lockUntil: null, lastLoginAt: now } }, { session: tx });
+      await Session.updateMany({ user: user._id, revokedAt: null }, { $set: { revokedAt: now, revokedReason: 'REPLACED' } }, { session: tx });
+      const [s] = await Session.create([{ user: user._id, tokenHash: sha256(secret), rotatedAt: now, lastActivityAt: now, userAgent: (req.get('user-agent') ?? '').slice(0, 300), ip: req.ip ?? '', expiresAt }], { session: tx });
+      return String(s?._id);
+    });
     await log('SUCCESS');
-    setCookie(res, session.id as string, secret, expiresAt);
-    return { accessToken: signAccessToken(user._id.toHexString(), session.id as string), user: profile(user) };
+    setCookie(res, sid, secret, expiresAt);
+    return { accessToken: signAccessToken(user._id.toHexString(), sid), user: profile(user) };
   },
 });
 
@@ -118,7 +124,11 @@ route({
     const c = readCookie(req);
     if (!c) throw new AppError('SESSION_EXPIRED');
     const now = new Date();
-    const fail = (code: 'SESSION_EXPIRED' | 'TOKEN_REUSED') => { res.clearCookie(COOKIE, cookieOptions); return new AppError(code); };
+    const fail = (code: ErrorCode) => { res.clearCookie(COOKIE, cookieOptions); return new AppError(code); };
+    // The reason is given only to whoever holds one of the session's own tokens.
+    const held = await Session.findOne({ _id: oid(c.sid), $or: [{ tokenHash: c.hash }, { previousHash: c.hash }] }).lean();
+    const problem = held && sessionProblem(held, now.getTime());
+    if (problem) throw fail(problem);
     const live = { _id: oid(c.sid), revokedAt: null, expiresAt: { $gt: now } };
     const secret = randomToken();
     const next = { tokenHash: sha256(secret), rotatedAt: now };
@@ -151,10 +161,15 @@ route({
   },
 });
 
+route({
+  method: 'post', path: '/activity', summary: 'Report that the person is using the app, which keeps the session open', auth: ROLES, allowPasswordPending: true,
+  handler: async ({ user }) => { await Session.updateOne({ _id: user.sessionId, revokedAt: null }, { $set: { lastActivityAt: new Date() } }); return { done: true }; },
+});
+
 route({ method: 'get', path: '/me', summary: 'Current user', auth: ROLES, allowPasswordPending: true, handler: async ({ user }) => ({ id: user.id, name: user.name, email: user.email, role: user.role, mustChangePassword: user.mustChangePassword }) });
 
 route({
-  method: 'post', path: '/change-password', summary: 'Change own password', auth: ROLES, allowPasswordPending: true, body: z.strictObject({ currentPassword: z.string().min(1).max(128), newPassword: passwordSchema }),
+  method: 'post', path: '/change-password', summary: 'Change own password', auth: ROLES, allowPasswordPending: true, limit: LIMITS.SENSITIVE, body: z.strictObject({ currentPassword: z.string().min(1).max(128), newPassword: passwordSchema }),
   handler: async ({ user, body, requestId, req }) => {
     const u = await User.findById(user.id).select('+passwordHash').lean();
     if (!u || !(await verifyPassword(u.passwordHash, body.currentPassword))) throw new AppError('VALIDATION_ERROR', 'Wrong current password', { where: 'body', issues: [{ path: 'currentPassword', code: 'WRONG_PASSWORD', message: 'WRONG_PASSWORD' }] });
@@ -166,17 +181,4 @@ route({
   },
 });
 
-route({
-  method: 'get', path: '/sessions', summary: 'Own active sessions', auth: ROLES,
-  handler: async ({ user }) => (await Session.find({ user: user.id, revokedAt: null, expiresAt: { $gt: new Date() } }).select('userAgent ip createdAt rotatedAt').sort({ rotatedAt: -1 }).limit(50).lean()).map((s) => ({ ...s, current: s._id.toHexString() === user.sessionId })),
-});
-route({
-  method: 'delete', path: '/sessions/:id', summary: 'Revoke one own session', auth: ROLES, params: idParams,
-  handler: async ({ user, params, requestId }) => {
-    const r = await Session.updateOne({ _id: params.id, user: user.id, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'REVOKED' } });
-    if (!r.modifiedCount) throw notFound('session');
-    await audit({ user, action: 'SESSION_REVOKED', resource: 'SESSION', resourceId: params.id, requestId });
-    return { done: true };
-  },
-});
 export default router;

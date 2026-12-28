@@ -1,5 +1,9 @@
 export const ROLES = ['SUPERADMIN', 'STOCK_MANAGER', 'VIEWER'] as const;
 export type Role = (typeof ROLES)[number];
+/** Who may do what. A stock manager only reports operations: no route that returns a stock figure may list that role. */
+export const ADMIN = ['SUPERADMIN'] as const satisfies readonly Role[];
+export const READERS = ['SUPERADMIN', 'VIEWER'] as const satisfies readonly Role[];
+export const OPERATORS = ['SUPERADMIN', 'STOCK_MANAGER'] as const satisfies readonly Role[];
 
 export const BASE_UNITS = ['PIECE', 'BOTTLE', 'BAG', 'PAIR', 'ROLL', 'GRAM', 'KILOGRAM', 'MILLILITER', 'LITER', 'CENTIMETER', 'METER'] as const;
 export const PACKAGE_TYPES = ['CARTON', 'BOX', 'PACK', 'CRATE', 'SACK', 'DOZEN', 'PALLET'] as const;
@@ -33,7 +37,7 @@ export const stockStatusOf = (stock: number, min: number): StockStatus => (stock
 export const STOCKTAKING_STATUS = ['DRAFT', 'IN_PROGRESS', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'CANCELLED'] as const;
 export type StocktakingStatus = (typeof STOCKTAKING_STATUS)[number];
 
-export const ALERT_TYPES = ['LOW_STOCK', 'OUT_OF_STOCK', 'CORRECTION_PENDING', 'STOCKTAKING_PENDING', 'INTEGRITY', 'USER_PENDING'] as const;
+export const ALERT_TYPES = ['LOW_STOCK', 'OUT_OF_STOCK', 'SUBMISSION_PENDING', 'CORRECTION_PENDING', 'STOCKTAKING_PENDING', 'INTEGRITY', 'USER_PENDING'] as const;
 export type AlertType = (typeof ALERT_TYPES)[number];
 
 /** Unreviewed sign-ups kept at once, so a stranger cannot flood the approval list. */

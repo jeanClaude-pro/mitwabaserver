@@ -2,7 +2,7 @@ import type { PipelineStage } from 'mongoose';
 import { z } from 'zod';
 import { createModule, objectId } from '../../lib/http.js';
 import { addDays, isoDay, PERIODS, resolvePeriod, type ResolvedPeriod } from '../../lib/time.js';
-import { ROLES } from '../../models/constants.js';
+import { READERS } from '../../models/constants.js';
 import { Movement, Product } from '../../models/index.js';
 import { canSeeCosts, productFilter } from '../products/service.js';
 import { getSettings } from '../settings/service.js';
@@ -53,7 +53,7 @@ export function bucketKeys(p: Pick<ResolvedPeriod, 'from' | 'to' | 'bucket'>): s
 
 const { router, route } = createModule('/dashboard');
 route({
-  method: 'get', path: '/', summary: 'Current stock overview and activity for a period', auth: ROLES,
+  method: 'get', path: '/', summary: 'Current stock overview and activity for a period', auth: READERS,
   query: z.strictObject({ period: z.enum(PERIODS).default('month'), from: isoDay.optional(), to: isoDay.optional(), categoryId: objectId.optional(), supplierId: objectId.optional(), productId: objectId.optional() }).refine((q) => !q.from || !q.to || q.from <= q.to, { path: ['from'], message: 'INVALID_RANGE' }),
   handler: async ({ query: q, user }) => {
     const s = await getSettings();

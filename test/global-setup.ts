@@ -8,7 +8,14 @@ declare module 'vitest' { export interface ProvidedContext { mongoUri: string } 
  * Set MONGOMS_SYSTEM_BINARY to use an installed mongod, or TEST_MONGODB_URI to use an existing replica set.
  */
 export default async function setup(project: TestProject) {
-  if (process.env.TEST_MONGODB_URI) { project.provide('mongoUri', process.env.TEST_MONGODB_URI); return; }
+  const external = process.env.TEST_MONGODB_URI;
+  if (external) {
+    if (process.env.CI || !/^mongodb:\/\/(?:127\.0\.0\.1|localhost):\d+\/?(?:\?replicaSet=[\w-]+)?$/.test(external)) {
+      throw new Error('TEST_MONGODB_URI is only permitted locally for a dedicated loopback replica set');
+    }
+    project.provide('mongoUri', external);
+    return;
+  }
   const rs = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
   project.provide('mongoUri', rs.getUri());
   return async () => { await rs.stop(); };
